@@ -1,0 +1,403 @@
+async function startServer() {
+  const app = express();
+  app.use(express.json());
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true });
+  });
+
+  app.get('/api/overview', (_req, res) => {
+    const db = readDatabase();
+    res.json({
+      ...db,
+      metrics: computeMetrics(db),
+    });
+  });
+
+  app.post('/api/trips', (req, res) => {
+    try {
+      const db = readDatabase();
+      const {
+        passengerName,
+        passengerPhone,
+        pickupZone,
+        pickupAddress,
+        dropoffZone,
+        dropoffAddress,
+        vehicleClass,
+        paymentStatus,
+        notes,
+        autoAssignCabId,
+        autoAssignDriverId,
+      } = req.body as {
+        passengerName: string;
+        passengerPhone: string;
+        pickupZone: TripSector;
+        pickupAddress: string;
+        dropoffZone: CityZone;
+        dropoffAddress: string;
+        vehicleClass: VehicleClass;
+        paymentStatus?: Trip['paymentStatus'];
+        notes?: string;
+        autoAssignCabId?: string | null;
+        autoAssignDriverId?: string | null;
+      };
+
+      if (!passengerName?.trim() || !pickupAddress?.trim() || !dropoffAddress?.trim()) {
+        res.status(400).json({ error: 'Passenger name, pickup address, and dropoff address are required.' });
+        return;
+      }
+
+      const fare = calculateFareBreakdown(pickupZone, dropoffZone, vehicleClass, db.tariffs);
+      const nextNum = 4823 + db.trips.length;
+      const trip: Trip = {
+        id: `trp-${Date.now()}`,
+        bookingCode: `BK-${nextNum}`,
+        passengerName: passengerName.trim(),
+        passengerPhone: passengerPhone?.trim() || '+1 (415) 555-0199',
+        pickupZone,
+        pickupAddress: pickupAddress.trim(),
+        dropoffZone,
+        dropoffAddress: dropoffAddress.trim(),
+        vehicleClass,
+        ...fare,
+        status: 'Pending',
+        paymentStatus: paymentStatus || 'Pending',
+        cabId: null,
+        driverId: null,
+        requestedAt: new Date().toISOString(),
+        scheduledFor: null,
+        completedAt: null,
+        notes: notes?.trim() || '',
+      };
+
+      db.trips.unshift(trip);
+      writeDatabase(db);
+
+      if (autoAssignCabId) {
+        assignCabToTrip(db, trip.id, autoAssignCabId, autoAssignDriverId ?? null);
+      }
+
+      const freshDb = readDatabase();
+      res.status(201).json({
+        trip: freshDb.trips.find((t) => t.id === trip.id),
+        metrics: computeMetrics(freshDb),
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to create booking.' });
+    }
+  });
+
+  app.post('/api/trips/:id/dispatch', (req, res) => {
+    try {
+      const db = readDatabase();
+      const { cabId, driverId } = req.body as { cabId: string; driverId?: string | null };
+      if (!cabId) {
+        res.status(400).json({ error: 'A cab selection is required to dispatch.' });
+        return;
+      }
+      const trip = assignCabToTrip(db, req.params.id, cabId, driverId ?? null);
+      res.json({ trip });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Dispatch failed.' });
+    }
+  });
+
+  app.post('/api/dispatch/assign-all', (_req, res) => {
+    try {
+      const db = readDatabase();
+      const result = assignAllPendingTrips(db);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Bulk dispatch failed.' });
+    }
+  });
+
+  app.post('/api/fleet/assign-locations', (_req, res) => {
+    try {
+      const db = readDatabase();
+      const result = assignAllLocations(db);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to assign locations.' });
+    }
+  });
+
+  app.patch('/api/trips/:id/status', (req, res) => {
+    try {
+      const db = readDatabase();
+      const { status, paymentStatus } = req.body as {
+        status: TripStatus;
+        paymentStatus?: Trip['paymentStatus'];
+      };
+      const trip = updateTripStatus(db, req.params.id, status, paymentStatus);
+      res.json({ trip });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Status update failed.' });
+    }
+  });
+
+  app.post('/api/cabs', (req, res) => {
+    try {
+      const db = readDatabase();
+      const {
+        unitNumber,
+        plateNumber,
+        makeModel,
+        year,
+        vehicleClass,
+        zone,
+        odometerKm,
+        fuelLevelPct,
+        assignedDriverId,
+      } = req.body as {
+        unitNumber: string;
+        plateNumber: string;
+        makeModel: string;
+        year: number;
+        vehicleClass: VehicleClass;
+        zone: CityZone;
+        odometerKm: number;
+        fuelLevelPct: number;
+        assignedDriverId?: string | null;
+      };
+
+      if (!unitNumber?.trim() || !plateNumber?.trim() || !makeModel?.trim()) {
+        res.status(400).json({ error: 'Unit number, license plate, and model are required.' });
+        return;
+      }
+
+      const coords = getZoneCoords(zone || 'Downtown');
+      const newCab: Cab = {
+        id: `cab-${Date.now()}`,
+        unitNumber: unitNumber.trim().toUpperCase(),
+        plateNumber: plateNumber.trim().toUpperCase(),
+        makeModel: makeModel.trim(),
+        year: Number(year) || 2025,
+        vehicleClass: vehicleClass || 'Sedan',
+        status: 'Available',
+        zone: zone || 'Downtown',
+        coordinates: {
+          x: Math.min(90, Math.max(10, coords.x + (Math.random() - 0.5) * 6)),
+          y: Math.min(90, Math.max(10, coords.y + (Math.random() - 0.5) * 6)),
+        },
+        odometerKm: Number(odometerKm) || 0,
+        fuelLevelPct: Math.min(100, Math.max(0, Number(fuelLevelPct) || 100)),
+        assignedDriverId: assignedDriverId || null,
+        lastServiceDate: new Date().toISOString().slice(0, 10),
+      };
+
+      if (assignedDriverId) {
+        const drv = db.drivers.find((d) => d.id === assignedDriverId);
+        if (drv) {
+          drv.assignedCabId = newCab.id;
+        }
+      }
+
+      db.cabs.unshift(newCab);
+      writeDatabase(db);
+      res.status(201).json({ cab: newCab });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to register cab.' });
+    }
+  });
+
+  app.patch('/api/cabs/:id', (req, res) => {
+    try {
+      const db = readDatabase();
+      const cab = db.cabs.find((c) => c.id === req.params.id);
+      if (!cab) {
+        res.status(404).json({ error: 'Cab not found.' });
+        return;
+      }
+      const { status, zone, assignedDriverId, fuelLevelPct, odometerKm, makeModel, vehicleClass } =
+        req.body as Partial<Cab>;
+
+      if (status) {
+        updateCabStatus(db, cab.id, status as CabStatus);
+      }
+      if (zone) {
+        cab.zone = zone;
+        const coords = getZoneCoords(zone);
+        cab.coordinates = {
+          x: Math.min(90, Math.max(10, coords.x + (Math.random() - 0.5) * 6)),
+          y: Math.min(90, Math.max(10, coords.y + (Math.random() - 0.5) * 6)),
+        };
+      }
+      if (assignedDriverId !== undefined) {
+        if (cab.assignedDriverId) {
+          const prevDrv = db.drivers.find((d) => d.id === cab.assignedDriverId);
+          if (prevDrv && prevDrv.assignedCabId === cab.id) prevDrv.assignedCabId = null;
+        }
+        cab.assignedDriverId = assignedDriverId;
+        if (assignedDriverId) {
+          const nextDrv = db.drivers.find((d) => d.id === assignedDriverId);
+          if (nextDrv) nextDrv.assignedCabId = cab.id;
+        }
+      }
+      if (fuelLevelPct !== undefined) cab.fuelLevelPct = Number(fuelLevelPct);
+      if (odometerKm !== undefined) cab.odometerKm = Number(odometerKm);
+      if (makeModel) cab.makeModel = makeModel;
+      if (vehicleClass) cab.vehicleClass = vehicleClass;
+
+      writeDatabase(db);
+      res.json({ cab });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to update cab.' });
+    }
+  });
+
+  app.post('/api/drivers', (req, res) => {
+    try {
+      const db = readDatabase();
+      const { name, phone, licenseNumber, shiftWindow, assignedCabId } = req.body as {
+        name: string;
+        phone: string;
+        licenseNumber: string;
+        shiftWindow: string;
+        assignedCabId?: string | null;
+      };
+
+      if (!name?.trim() || !phone?.trim() || !licenseNumber?.trim()) {
+        res.status(400).json({ error: 'Driver name, phone, and license number are required.' });
+        return;
+      }
+
+      const driver: Driver = {
+        id: `drv-${Date.now()}`,
+        name: name.trim(),
+        phone: phone.trim(),
+        licenseNumber: licenseNumber.trim().toUpperCase(),
+        avatarUrl: null,
+        status: 'On Duty',
+        rating: 5.0,
+        completedTrips: 0,
+        todayEarnings: 0,
+        assignedCabId: assignedCabId || null,
+        shiftWindow: shiftWindow?.trim() || '08:00 - 16:00',
+        joinedDate: new Date().toISOString().slice(0, 10),
+      };
+
+      if (assignedCabId) {
+        const cab = db.cabs.find((c) => c.id === assignedCabId);
+        if (cab) cab.assignedDriverId = driver.id;
+      }
+
+      db.drivers.unshift(driver);
+      writeDatabase(db);
+      res.status(201).json({ driver });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to add driver.' });
+    }
+  });
+
+  app.patch('/api/drivers/:id', (req, res) => {
+    try {
+      const db = readDatabase();
+      const driver = db.drivers.find((d) => d.id === req.params.id);
+      if (!driver) {
+        res.status(404).json({ error: 'Driver not found.' });
+        return;
+      }
+      const { status, shiftWindow, assignedCabId } = req.body as Partial<Driver>;
+      if (status) {
+        updateDriverStatus(db, driver.id, status as DriverStatus);
+      }
+      if (shiftWindow) driver.shiftWindow = shiftWindow;
+      if (assignedCabId !== undefined) {
+        if (driver.assignedCabId) {
+          const oldCab = db.cabs.find((c) => c.id === driver.assignedCabId);
+          if (oldCab && oldCab.assignedDriverId === driver.id) oldCab.assignedDriverId = null;
+        }
+        driver.assignedCabId = assignedCabId;
+        if (assignedCabId) {
+          const newCab = db.cabs.find((c) => c.id === assignedCabId);
+          if (newCab) newCab.assignedDriverId = driver.id;
+        }
+      }
+      writeDatabase(db);
+      res.json({ driver });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to update driver.' });
+    }
+  });
+
+  app.post('/api/maintenance', (req, res) => {
+    try {
+      const db = readDatabase();
+      const { cabId, serviceType, vendor, scheduledDate, odometerKm, cost, status, notes } =
+        req.body as Omit<MaintenanceRecord, 'id'>;
+
+      if (!cabId || !serviceType?.trim()) {
+        res.status(400).json({ error: 'Cab and service type are required.' });
+        return;
+      }
+
+      const cab = db.cabs.find((c) => c.id === cabId);
+      if (!cab) {
+        res.status(404).json({ error: 'Selected cab not found.' });
+        return;
+      }
+
+      const record: MaintenanceRecord = {
+        id: `mnt-${Date.now()}`,
+        cabId,
+        serviceType: serviceType.trim(),
+        vendor: vendor?.trim() || 'Metro Fleet Garage',
+        scheduledDate: scheduledDate || new Date().toISOString().slice(0, 10),
+        odometerKm: Number(odometerKm) || cab.odometerKm,
+        cost: Number(cost) || 0,
+        status: status || 'Scheduled',
+        notes: notes?.trim() || '',
+      };
+
+      if (record.status === 'In Shop') {
+        cab.status = 'Maintenance';
+      }
+
+      db.maintenance.unshift(record);
+      writeDatabase(db);
+      res.status(201).json({ record });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to log maintenance.' });
+    }
+  });
+
+  app.patch('/api/maintenance/:id', (req, res) => {
+    try {
+      const db = readDatabase();
+      const { status } = req.body as { status: MaintenanceStatus };
+      const record = updateMaintenanceStatus(db, req.params.id, status);
+      res.json({ record });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to update maintenance.' });
+    }
+  });
+
+  app.put('/api/tariffs', (req, res) => {
+    try {
+      const db = readDatabase();
+      const { tariffs } = req.body as { tariffs: TariffRule[] };
+      if (!Array.isArray(tariffs) || tariffs.length === 0) {
+        res.status(400).json({ error: 'Invalid tariff rules.' });
+        return;
+      }
+      db.tariffs = tariffs.map((t) => ({
+        vehicleClass: t.vehicleClass,
+        baseFare: Math.max(0, Number(t.baseFare)),
+        perKmRate: Math.max(0, Number(t.perKmRate)),
+        perMinWaitRate: Math.max(0, Number(t.perMinWaitRate)),
+        airportSurcharge: Math.max(0, Number(t.airportSurcharge)),
+        surgeMultiplier: Math.max(0.5, Number(t.surgeMultiplier)),
+      }));
+      writeDatabase(db);
+      res.json({ tariffs: db.tariffs });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to save tariffs.' });
+    }
+  });
+
+  app.get('/api/source', (_req, res) => {
+    // Reads allowlisted project files (server.ts, index.html, package.json, tsconfig.json,
+    // vite.config.ts, metadata.json, server/*, src/*) and returns { files: SourceFile[] }
+  });
